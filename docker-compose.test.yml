@@ -1,0 +1,62 @@
+# docker-compose.test.yml
+# Used exclusively in CI to run integration tests against ephemeral services.
+# Usage: docker compose -f docker-compose.test.yml up --build --abort-on-container-exit
+
+
+services:
+  # Test runner container
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder   # builder stage has devDependencies (jest, supertest)
+    container_name: rate-limiter-test-runner
+    command: ["npm", "test"]
+    environment:
+      NODE_ENV: test
+      MONGO_URI: mongodb://mongo-test:27017/ratelimiter_test
+      REDIS_URL: redis://redis-test:6379
+      DEFAULT_RATE_LIMIT_MAX_REQUESTS: 100
+      DEFAULT_RATE_LIMIT_WINDOW_SECONDS: 60
+      CONFIG_CACHE_TTL_SECONDS: 300
+      BCRYPT_SALT_ROUNDS: 10
+      PORT: 3000
+    depends_on:
+      mongo-test:
+        condition: service_healthy
+      redis-test:
+        condition: service_healthy
+    networks:
+      - test-network
+
+  mongo-test:
+    image: mongo:7-jammy
+    container_name: rate-limiter-mongo-test
+    environment:
+      MONGO_INITDB_DATABASE: ratelimiter_test
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')", "--quiet"]
+      interval: 5s
+      timeout: 3s
+      start_period: 20s
+      retries: 10
+    networks:
+      - test-network
+    tmpfs:
+      - /data/db  # ephemeral storage — no persistence needed for tests
+
+  redis-test:
+    image: redis:7-alpine
+    container_name: rate-limiter-redis-test
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      start_period: 5s
+      retries: 5
+    networks:
+      - test-network
+
+networks:
+  test-network:
+    driver: bridge

@@ -1,0 +1,106 @@
+# ─── Shared environment defaults ──────────────────────────────────────────────
+x-common-env: &common-env
+  NODE_ENV: ${NODE_ENV:-development}
+  MONGO_URI: mongodb://mongo:27017/ratelimiter
+  REDIS_URL: redis://redis:6379
+  DEFAULT_RATE_LIMIT_MAX_REQUESTS: ${DEFAULT_RATE_LIMIT_MAX_REQUESTS:-100}
+  DEFAULT_RATE_LIMIT_WINDOW_SECONDS: ${DEFAULT_RATE_LIMIT_WINDOW_SECONDS:-60}
+  CONFIG_CACHE_TTL_SECONDS: ${CONFIG_CACHE_TTL_SECONDS:-300}
+  BCRYPT_SALT_ROUNDS: ${BCRYPT_SALT_ROUNDS:-10}
+  PORT: ${PORT:-3000}
+
+services:
+  # ─── Application ────────────────────────────────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: rate-limiter-app
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      <<: *common-env
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - rate-limiter-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─── MongoDB ─────────────────────────────────────────────────────────────────
+  mongo:
+    image: mongo:7-jammy
+    container_name: rate-limiter-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      # Persist data across container restarts
+      - mongo-data:/data/db
+      # Auto-execute seed script on first initialization
+      - ./docker/mongo-init/seed.js:/docker-entrypoint-initdb.d/01-seed.js:ro
+    environment:
+      # No auth required for local dev; add MONGO_INITDB_ROOT_USERNAME/PASSWORD for prod
+      MONGO_INITDB_DATABASE: ratelimiter
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')", "--quiet"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - rate-limiter-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # ─── Redis ────────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: rate-limiter-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    command: >
+      redis-server
+      --save 60 1
+      --loglevel warning
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - rate-limiter-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+# ─── Named Volumes ────────────────────────────────────────────────────────────
+volumes:
+  mongo-data:
+    driver: local
+  redis-data:
+    driver: local
+
+# ─── Network ──────────────────────────────────────────────────────────────────
+networks:
+  rate-limiter-network:
+    driver: bridge
