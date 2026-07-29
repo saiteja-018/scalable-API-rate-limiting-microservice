@@ -9,7 +9,7 @@ module.exports = {
 
   verbose: true,
   testTimeout: 30000,
-  runInBand: true,   // integration tests must run serially (shared DB state)
+  maxWorkers: 1,     // integration tests must run serially (shared DB state)
   forceExit: true,
 
   collectCoverageFrom: ['src/**/*.js', '!src/server.js'],
