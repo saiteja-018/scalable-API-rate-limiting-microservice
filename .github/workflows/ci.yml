@@ -1,0 +1,164 @@
+name: CI/CD — Rate Limiting Microservice
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/rate-limiting-microservice
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Job 1: Lint, Unit Tests, Integration Tests
+  # ═══════════════════════════════════════════════════════════════════════════
+  test:
+    name: Test Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      # ── 1. Checkout source ────────────────────────────────────────────────
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── 2. Set up Node.js ─────────────────────────────────────────────────
+      - name: Set up Node.js 18
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+
+      # ── 3. Install dependencies ──────────────────────────────────────────
+      - name: Install dependencies
+        run: npm ci
+
+      # ── 4. Start infrastructure for integration tests ────────────────────
+      - name: Start MongoDB and Redis via docker-compose
+        run: |
+          docker compose up -d mongo redis
+          echo "Waiting for services to be healthy..."
+          timeout 60 bash -c '
+            until [ "$(docker inspect --format="{{.State.Health.Status}}" rate-limiter-mongo 2>/dev/null)" = "healthy" ]; do
+              echo "  Waiting for MongoDB..."; sleep 3;
+            done
+            echo "  MongoDB is healthy"
+            until [ "$(docker inspect --format="{{.State.Health.Status}}" rate-limiter-redis 2>/dev/null)" = "healthy" ]; do
+              echo "  Waiting for Redis..."; sleep 2;
+            done
+            echo "  Redis is healthy"
+          '
+
+      # ── 5. Run Unit Tests ────────────────────────────────────────────────
+      - name: Run unit tests
+        run: npm run test:unit
+        env:
+          NODE_ENV: test
+
+      # ── 6. Run Integration Tests ─────────────────────────────────────────
+      - name: Run integration tests
+        run: npm run test:integration
+        env:
+          NODE_ENV: test
+          MONGO_URI: mongodb://localhost:27017/ratelimiter_test
+          REDIS_URL: redis://localhost:6379
+          DEFAULT_RATE_LIMIT_MAX_REQUESTS: 100
+          DEFAULT_RATE_LIMIT_WINDOW_SECONDS: 60
+          CONFIG_CACHE_TTL_SECONDS: 300
+          BCRYPT_SALT_ROUNDS: 10
+          PORT: 3000
+
+      # ── 7. Collect test coverage ─────────────────────────────────────────
+      - name: Generate test coverage report
+        run: npm run test:coverage
+        env:
+          NODE_ENV: test
+          MONGO_URI: mongodb://localhost:27017/ratelimiter_test
+          REDIS_URL: redis://localhost:6379
+          DEFAULT_RATE_LIMIT_MAX_REQUESTS: 100
+          DEFAULT_RATE_LIMIT_WINDOW_SECONDS: 60
+          CONFIG_CACHE_TTL_SECONDS: 300
+          BCRYPT_SALT_ROUNDS: 10
+          PORT: 3000
+        continue-on-error: true
+
+      # ── 8. Upload coverage to Codecov (optional) ─────────────────────────
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          files: ./coverage/lcov.info
+          fail_ci_if_error: false
+
+      # ── 9. Teardown infrastructure ───────────────────────────────────────
+      - name: Teardown docker-compose
+        if: always()
+        run: docker compose down -v
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Job 2: Build Docker Image & Push to GHCR
+  # Runs only on push to main (not PRs) and only if tests pass.
+  # ═══════════════════════════════════════════════════════════════════════════
+  build-and-push:
+    name: Build & Push Docker Image
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      # ── 1. Checkout source ────────────────────────────────────────────────
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── 2. Set up Docker Buildx (enables multi-platform & cache) ─────────
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # ── 3. Log in to GitHub Container Registry ───────────────────────────
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ── 4. Extract Docker metadata (tags and labels) ─────────────────────
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,format=long
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      # ── 5. Build and push multi-stage Docker image ───────────────────────
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          target: production
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          platforms: linux/amd64,linux/arm64
+
+      # ── 6. Summarize pushed image ─────────────────────────────────────────
+      - name: Output image digest
+        run: |
+          echo "## Docker Image Published" >> $GITHUB_STEP_SUMMARY
+          echo "**Registry**: ghcr.io" >> $GITHUB_STEP_SUMMARY
+          echo "**Image**: \`${{ env.IMAGE_NAME }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Tags**: ${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Commit SHA**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
